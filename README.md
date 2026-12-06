@@ -1,6 +1,6 @@
 # Coffee Ninja — InquiryFlow
 
-A full-stack, role-based customer inquiry and support management system built with React, TypeScript, Redux Toolkit Query, Express, PostgreSQL, Drizzle ORM, Socket.IO, and Cloudinary.
+A full-stack, role-based customer inquiry and support management system built with React, TypeScript, Redux Toolkit Query, Express, PostgreSQL, Drizzle ORM, Socket.IO, Redis and Cloudinary.
 
 ---
 
