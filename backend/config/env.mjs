@@ -20,6 +20,7 @@ const envSchema = z.object({
     CLOUDINARY_CLOUD_NAME: z.string().trim().min(1),
     CLOUDINARY_API_KEY: z.string().trim().min(1),
     CLOUDINARY_API_SECRET: z.string().trim().min(1),
+    REDIS_URL: z.string().url(),
 });
 
 export const env = envSchema.parse(process.env);

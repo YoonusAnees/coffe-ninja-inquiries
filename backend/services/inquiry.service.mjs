@@ -12,7 +12,12 @@ import { notifications } from "../config/db/schema/schema.notifications.mjs";
 import { notifyEmployeeInboxChanged } from "../config/notificationSocket.mjs";
 import { APIHelper } from "../utils/apiHelper.mjs";
 import { paginationSchema } from "../utils/pagination.mjs";
+import { buildCacheKey, getOrSetCache, invalidateCache, invalidateCachePattern } from "../utils/cache.mjs";
+import { REPORT_CACHE_KEYS } from "./report.service.mjs";
 
+const ADMIN_INQUIRIES_CACHE_KEY = "inquiries:admin:all";
+const LIST_CACHE_TTL_SECONDS = 60;
+const ASSIGNABLE_EMPLOYEES_TTL_SECONDS = 300;
 
 
 const myInquiryQuerySchema = paginationSchema.extend({
@@ -93,36 +98,58 @@ export const createInqury = async (customerId, data) => {
             createdAt: inquiries.createdAt,
         });
 
-    return formatInquiry(inquiry);
+    const formatted = formatInquiry(inquiry);
+
+    await Promise.all([
+        invalidateCachePattern(`inquiries:customer:${customerId}:*`),
+        invalidateCache(ADMIN_INQUIRIES_CACHE_KEY, REPORT_CACHE_KEYS.INQUIRY_STATUS)
+    ]);
+
+    return formatted;
 
 };
 
 
 export const listMyInquiries = async (customerId, queryString = {}) => {
     const params = myInquiryQuerySchema.parse(queryString);
-    const query = db
-        .select({
-            id: inquiries.id,
-            number: inquiries.number,
-            subject: inquiries.subject,
-            status: inquiries.status,
-            createdAt: inquiries.createdAt,
-        })
-        .from(inquiries)
-        .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
 
-    const customerOwnsInquiry = eq(inquiries.customerId, customerId);
+    const runQuery = async () => {
+        const query = db
+            .select({
+                id: inquiries.id,
+                number: inquiries.number,
+                subject: inquiries.subject,
+                status: inquiries.status,
+                createdAt: inquiries.createdAt,
+            })
+            .from(inquiries)
+            .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
 
-    const result = await new APIHelper(query, params, [customerOwnsInquiry])
-        .search(inquiries.subject)
-        .filter({ status: inquiries.status })
-        .pagination();
+        const customerOwnsInquiry = eq(inquiries.customerId, customerId);
 
-    return {
-        inquiries: result.rows.map(formatInquiry),
-        pagination: result.pagination,
+        const result = await new APIHelper(query, params, [customerOwnsInquiry])
+            .search(inquiries.subject)
+            .filter({ status: inquiries.status })
+            .pagination();
+
+        return {
+            inquiries: result.rows.map(formatInquiry),
+            pagination: result.pagination,
+        };
     };
-}
+
+    if (params.search) {
+        return runQuery();
+    }
+
+    const cacheKey = buildCacheKey(`inquiries:customer:${customerId}`, {
+        page: params.page,
+        limit: params.limit,
+        status: params.status,
+    });
+
+    return getOrSetCache(cacheKey, LIST_CACHE_TTL_SECONDS, runQuery);
+};
 
 export const getMyInquryById = async (customerId, dataId) => {
 
@@ -152,58 +179,75 @@ export const getMyInquryById = async (customerId, dataId) => {
 }
 
 export const inquriesAdmin = async () => {
-    const inquiry = await db
-        .select({
-            id: inquiries.id,
-            number: inquiries.number,
-            subject: inquiries.subject,
-            status: inquiries.status,
-            priority: inquiries.priority,
-            customerName: customer.fullName,
-            assignedEmployeeId: inquiries.assignedEmployeeId,
-            assignedEmployeeName: employee.fullName,
-            version: inquiries.version,
-            createdAt: inquiries.createdAt,
-        }).from(inquiries)
-        .innerJoin(customer, eq(customer.userId, inquiries.customerId))
-        .leftJoin(employee, eq(employee.userId, inquiries.assignedEmployeeId))
-        .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
-    return inquiry.map(formatInquiry)
+    return getOrSetCache(ADMIN_INQUIRIES_CACHE_KEY, LIST_CACHE_TTL_SECONDS, async () => {
+
+        const inquiry = await db
+            .select({
+                id: inquiries.id,
+                number: inquiries.number,
+                subject: inquiries.subject,
+                status: inquiries.status,
+                priority: inquiries.priority,
+                customerName: customer.fullName,
+                assignedEmployeeId: inquiries.assignedEmployeeId,
+                assignedEmployeeName: employee.fullName,
+                version: inquiries.version,
+                createdAt: inquiries.createdAt,
+            }).from(inquiries)
+            .innerJoin(customer, eq(customer.userId, inquiries.customerId))
+            .leftJoin(employee, eq(employee.userId, inquiries.assignedEmployeeId))
+            .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
+        return inquiry.map(formatInquiry)
+    })
+
 }
 
 
 export const listAssignableEmployee = async (queryString = {}) => {
     const params = assignableEmployeeQuerySchema.parse(queryString);
-    const query = db
-        .select({
-            id: users.id,
-            fullName: employee.fullName,
-            email: users.email
-        })
-        .from(employee)
-        .innerJoin(users, eq(users.id, employee.userId))
-        .orderBy(asc(employee.fullName), asc(users.id));
 
-    const result = await new APIHelper(query, params, [
-        eq(users.role, "EMPLOYEE"),
-        eq(users.isActive, true),
-    ])
-        .search(employee.fullName)
-        .pagination();
+    const runQuery = async () => {
+        const query = db
+            .select({
+                id: users.id,
+                fullName: employee.fullName,
+                email: users.email,
+            })
+            .from(employee)
+            .innerJoin(users, eq(users.id, employee.userId))
+            .orderBy(asc(employee.fullName), asc(users.id));
 
-    return {
-        employees: result.rows,
-        pagination: result.pagination,
+        const result = await new APIHelper(query, params, [
+            eq(users.role, "EMPLOYEE"),
+            eq(users.isActive, true),
+        ])
+            .search(employee.fullName)
+            .pagination();
+
+        return {
+            employees: result.rows,
+            pagination: result.pagination,
+        };
     };
-}
+
+    if (params.search) {
+        return runQuery();
+    }
+
+    const cacheKey = buildCacheKey("employees:assignable", {
+        page: params.page,
+        limit: params.limit,
+    });
+
+    return getOrSetCache(cacheKey, ASSIGNABLE_EMPLOYEES_TTL_SECONDS, runQuery);
+};
 
 
 export const assignInquiry = async (inquiryId, adminId, data) => {
     const id = inquiryIdSchema.parse(inquiryId);
     const { employeeId, priority, version } = assignInquirySchema.parse(data);
-    let notificationRecipientId = null;
 
-    const result = await db.transaction(async (t) => {
+    const txResult = await db.transaction(async (t) => {
         const [inquiry] = await t
             .select()
             .from(inquiries)
@@ -246,7 +290,10 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
         const statusChanged = nextStatus !== inquiry.status;
 
         if (!employeeChanged && !statusChanged && nextPriority === inquiry.priority) {
-            return formatInquiry(inquiry);
+            return {
+                inquiry: formatInquiry(inquiry),
+                didMutate: false,
+            };
         }
 
         const [updatedInquiry] = await t
@@ -273,8 +320,6 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
                 inquiryId: id,
                 type: "INQUIRY_ASSIGNED",
             });
-
-            notificationRecipientId = employeeId;
         }
 
         if (statusChanged) {
@@ -286,46 +331,91 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
             });
         }
 
-        return formatInquiry(updatedInquiry);
+        return {
+            inquiry: formatInquiry(updatedInquiry),
+            didMutate: true,
+            customerId: inquiry.customerId,
+            previousEmployeeId: inquiry.assignedEmployeeId,
+            notificationRecipientId: employeeChanged ? employeeId : null,
+        };
     });
 
-    if (notificationRecipientId) {
-        notifyEmployeeInboxChanged(notificationRecipientId);
+    if (txResult.didMutate) {
+        const invalidations = [
+            invalidateCache(
+                ADMIN_INQUIRIES_CACHE_KEY,
+                REPORT_CACHE_KEYS.INQUIRY_STATUS,
+                REPORT_CACHE_KEYS.EMPLOYEE_WORKLOAD,
+            ),
+            invalidateCachePattern(`inquiries:customer:${txResult.customerId}:*`),
+            invalidateCachePattern(`inquiries:employee:${employeeId}:*`),
+        ];
+
+        if (
+            txResult.previousEmployeeId &&
+            txResult.previousEmployeeId !== employeeId
+        ) {
+            invalidations.push(
+                invalidateCachePattern(`inquiries:employee:${txResult.previousEmployeeId}:*`),
+            );
+        }
+
+        await Promise.all(invalidations);
     }
 
-    return result;
+    if (txResult.notificationRecipientId) {
+        notifyEmployeeInboxChanged(txResult.notificationRecipientId);
+    }
+
+    return txResult.inquiry;
 };
 
 
 export const getAssignedInquires = async (employeeId, queryString = {}) => {
     const params = assignedInquiryQuerySchema.parse(queryString);
-    const query = db
-        .select({
-            id: inquiries.id,
-            number: inquiries.number,
-            subject: inquiries.subject,
-            status: inquiries.status,
-            priority: inquiries.priority,
-            createdAt: inquiries.createdAt
-        })
-        .from(inquiries)
-        .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
 
-    const result = await new APIHelper(query, params, [
-        eq(inquiries.assignedEmployeeId, employeeId),
-    ])
-        .search(inquiries.subject)
-        .filter({
-            status: inquiries.status,
-            priority: inquiries.priority,
-        })
-        .pagination();
+    const runQuery = async () => {
+        const query = db
+            .select({
+                id: inquiries.id,
+                number: inquiries.number,
+                subject: inquiries.subject,
+                status: inquiries.status,
+                priority: inquiries.priority,
+                createdAt: inquiries.createdAt,
+            })
+            .from(inquiries)
+            .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
 
-    return {
-        inquiries: result.rows.map(formatInquiry),
-        pagination: result.pagination,
+        const result = await new APIHelper(query, params, [
+            eq(inquiries.assignedEmployeeId, employeeId),
+        ])
+            .search(inquiries.subject)
+            .filter({
+                status: inquiries.status,
+                priority: inquiries.priority,
+            })
+            .pagination();
+
+        return {
+            inquiries: result.rows.map(formatInquiry),
+            pagination: result.pagination,
+        };
     };
-}
+
+    if (params.search) {
+        return runQuery();
+    }
+
+    const cacheKey = buildCacheKey(`inquiries:employee:${employeeId}`, {
+        page: params.page,
+        limit: params.limit,
+        status: params.status,
+        priority: params.priority,
+    });
+
+    return getOrSetCache(cacheKey, LIST_CACHE_TTL_SECONDS, runQuery);
+};
 
 export const getAssignedInquiry = async (inquiryId, employeeId) => {
     const id = inquiryIdSchema.parse(inquiryId);
@@ -358,7 +448,7 @@ export const updateAssignedInquiryStatus = async (inquiryId, employeeId, data) =
     const id = inquiryIdSchema.parse(inquiryId);
     const { status, version } = employeeStatusSchema.parse(data);
 
-    return db.transaction(async (t) => {
+    const txResult = await db.transaction(async (t) => {
         const [inquiry] = await t
             .select()
             .from(inquiries)
@@ -400,9 +490,25 @@ export const updateAssignedInquiryStatus = async (inquiryId, employeeId, data) =
             toStatus: status,
         });
 
-        return formatInquiry(updatedInquiry);
+        return {
+            inquiry: formatInquiry(updatedInquiry),
+            customerId: inquiry.customerId,
+        };
     });
+
+    await Promise.all([
+        invalidateCachePattern(`inquiries:customer:${txResult.customerId}:*`),
+        invalidateCachePattern(`inquiries:employee:${employeeId}:*`),
+        invalidateCache(
+            ADMIN_INQUIRIES_CACHE_KEY,
+            REPORT_CACHE_KEYS.INQUIRY_STATUS,
+            REPORT_CACHE_KEYS.EMPLOYEE_WORKLOAD,
+        ),
+    ]);
+
+    return txResult.inquiry;
 };
+
 
 const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) => {
     if (admin.role !== "ADMIN") {
@@ -412,9 +518,11 @@ const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) =
     const id = inquiryIdSchema.parse(inquiryId);
     const { version } = resolvedActionSchema.parse(data);
 
-    return db.transaction(async (tx) => {
+    const txResult = await db.transaction(async (tx) => {
         const [inquiry] = await tx
             .select({
+                customerId: inquiries.customerId,
+                assignedEmployeeId: inquiries.assignedEmployeeId,
                 status: inquiries.status,
                 version: inquiries.version,
             })
@@ -451,8 +559,31 @@ const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) =
             toStatus: updatedInquiry.status,
         });
 
-        return formatInquiry(updatedInquiry);
+        return {
+            inquiry: formatInquiry(updatedInquiry),
+            customerId: inquiry.customerId,
+            assignedEmployeeId: inquiry.assignedEmployeeId,
+        };
     });
+
+    const invalidations = [
+        invalidateCachePattern(`inquiries:customer:${txResult.customerId}:*`),
+        invalidateCache(
+            ADMIN_INQUIRIES_CACHE_KEY,
+            REPORT_CACHE_KEYS.INQUIRY_STATUS,
+            REPORT_CACHE_KEYS.EMPLOYEE_WORKLOAD,
+        ),
+    ];
+
+    if (txResult.assignedEmployeeId) {
+        invalidations.push(
+            invalidateCachePattern(`inquiries:employee:${txResult.assignedEmployeeId}:*`),
+        );
+    }
+
+    await Promise.all(invalidations);
+
+    return txResult.inquiry;
 };
 
 export const reopenInquiry = (inquiryId, admin, data) =>
