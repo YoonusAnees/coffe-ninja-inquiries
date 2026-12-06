@@ -13,6 +13,7 @@ import { io } from "socket.io-client";
 import coffeeNinjaLogo from "../../assets/coffee_ninja_logo.jpg";
 import { baseApi } from "../../app/baseApi";
 import { API_ORIGIN } from "../../config/env";
+import { getAuthToken } from "../../utils/authToken";
 import {
   NAV_ITEMS_BY_ROLE,
   getNotificationsPathForRole,
@@ -43,10 +44,12 @@ function useNotificationSync(userId: string, role: UserRole) {
   useEffect(() => {
     if (!hasNotifications) return;
 
+    const token = getAuthToken();
     const socket = io(API_ORIGIN || undefined, {
       autoConnect: false,
       withCredentials: true,
       transports: ["websocket"],
+      ...(token ? { auth: { token } } : {}),
     });
 
     const refreshInbox = () => {
@@ -73,9 +76,12 @@ function useNotificationSync(userId: string, role: UserRole) {
       socket.on("customer-reply:created", refreshInboxAndMessages);
     }
 
-    socket.connect();
+    const connectTimer = window.setTimeout(() => {
+      socket.connect();
+    }, 0);
 
     return () => {
+      window.clearTimeout(connectTimer);
       socket.off("notifications:ready", refreshInboxAndMessages);
       socket.off("notifications:changed", refreshInbox);
       socket.off("employee-reply:created", refreshInboxAndMessages);
