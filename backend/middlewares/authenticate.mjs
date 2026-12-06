@@ -7,10 +7,15 @@ import { customer } from "../config/db/schema/schema.customers.mjs";
 import { employee } from "../config/db/schema/schema.employees.mjs";
 import AppError from "../utils/AppError.mjs";
 import { verifyToken } from "../utils/token.mjs";
+import { getOrSetCache } from "../utils/cache.mjs";
 
 const tokenPayloadSchema = z.object({
     id: z.string().uuid(),
 });
+
+const AUTH_USER_TTL_SECONDS = 30;
+
+export const getAuthUserCacheKey = (userId) => `auth:user:${userId}`;
 
 /** Extract the JWT from the auth cookie or Authorization Bearer header. */
 export const extractRequestToken = (req) => {
@@ -30,7 +35,7 @@ export const extractRequestToken = (req) => {
     return null;
 };
 
-/** Verify a JWT string and load the active user profile from the database. */
+/** Verify a JWT string and load the active user profile (Redis cache-aside -> PostgreSQL). */
 export const resolveUserFromToken = async (token) => {
     if (!token) {
         throw new AppError("Please sign in.", 401);
@@ -57,20 +62,38 @@ export const resolveUserFromToken = async (token) => {
         throw new AppError("Invalid session. Please sign in again.", 401);
     }
 
-    const [user] = await db
-        .select({
-            id: users.id,
-            email: users.email,
-            role: users.role,
-            isActive: users.isActive,
-            customerFullName: customer.fullName,
-            employeeFullName: employee.fullName,
-        })
-        .from(users)
-        .leftJoin(customer, eq(customer.userId, users.id))
-        .leftJoin(employee, eq(employee.userId, users.id))
-        .where(eq(users.id, payload.data.id))
-        .limit(1);
+    const user = await getOrSetCache(
+        getAuthUserCacheKey(payload.data.id),
+        AUTH_USER_TTL_SECONDS,
+        async () => {
+            const [dbUser] = await db
+                .select({
+                    id: users.id,
+                    email: users.email,
+                    role: users.role,
+                    isActive: users.isActive,
+                    customerFullName: customer.fullName,
+                    employeeFullName: employee.fullName,
+                })
+                .from(users)
+                .leftJoin(customer, eq(customer.userId, users.id))
+                .leftJoin(employee, eq(employee.userId, users.id))
+                .where(eq(users.id, payload.data.id))
+                .limit(1);
+
+            if (!dbUser) {
+                return null;
+            }
+
+            return {
+                id: dbUser.id,
+                email: dbUser.email,
+                role: dbUser.role,
+                isActive: dbUser.isActive,
+                fullName: dbUser.customerFullName ?? dbUser.employeeFullName ?? "",
+            };
+        },
+    );
 
     if (!user || !user.isActive) {
         throw new AppError("Your account is unavailable.", 401);
@@ -80,7 +103,7 @@ export const resolveUserFromToken = async (token) => {
         id: user.id,
         email: user.email,
         role: user.role,
-        fullName: user.customerFullName ?? user.employeeFullName ?? "",
+        fullName: user.fullName,
     };
 };
 

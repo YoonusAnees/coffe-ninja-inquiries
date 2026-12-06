@@ -23,12 +23,31 @@ export const attachNotificationSocket = (httpServer) => {
 
     io.use(async (socket, next) => {
         try {
-            const cookieToken = socket.request.cookies?.token;
+            const cookieToken =
+                typeof socket.request.cookies?.token === "string"
+                    ? socket.request.cookies.token.trim()
+                    : "";
             const authToken =
                 typeof socket.handshake.auth?.token === "string"
-                    ? socket.handshake.auth.token
-                    : null;
-            const user = await resolveUserFromToken(cookieToken || authToken);
+                    ? socket.handshake.auth.token.trim()
+                    : "";
+
+            let user = null;
+            let lastError = null;
+
+            for (const candidate of [cookieToken, authToken]) {
+                if (!candidate) continue;
+                try {
+                    user = await resolveUserFromToken(candidate);
+                    break;
+                } catch (err) {
+                    lastError = err;
+                }
+            }
+
+            if (!user) {
+                return next(lastError ?? new Error("Please sign in."));
+            }
 
             if (!["CUSTOMER", "EMPLOYEE"].includes(user.role)) {
                 return next(new Error("A customer or employee account is required."));

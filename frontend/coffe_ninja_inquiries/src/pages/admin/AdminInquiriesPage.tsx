@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { ListSkeleton } from "../../components/ui/LoadingState";
+import PaginationControls from "../../components/ui/PaginationControls";
 import { PriorityBadge, StatusBadge } from "../../components/ui/StatusBadge";
 import {
   inquiryStatuses,
@@ -8,13 +9,18 @@ import {
   useGetAssignableEmployeesQuery,
   type InquiryStatus,
 } from "../../features/inquiries/inquiriesApi";
+import { useIsMobile } from "../../hooks/useIsMobile";
 import InquiryAssignmentForm from "./InquiryAssignmentForm";
 import ResolvedInquiryActions from "./ResolvedInquiryActions";
 
 export default function AdminInquiriesPage() {
+  const isMobile = useIsMobile();
+  const limit = isMobile ? 2 : 4;
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<InquiryStatus | "">("");
+  const [page, setPage] = useState(1);
 
   const queue = useGetAdminInquiriesQuery();
   const employeeList = useGetAssignableEmployeesQuery();
@@ -34,6 +40,11 @@ export default function AdminInquiriesPage() {
   });
 
   const inquiry = allInquiries.find((item) => item.id === selectedId);
+  const totalPages = Math.max(1, Math.ceil(inquiries.length / limit));
+  const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * limit;
+  const visibleInquiries = inquiries.slice(startIndex, startIndex + limit);
+  const hasNextPage = currentPage < totalPages;
 
   return (
     <main className="mx-auto w-full max-w-6xl space-y-5 px-4 py-5 sm:px-6 sm:py-6">
@@ -64,16 +75,20 @@ export default function AdminInquiriesPage() {
           aria-label="Search admin inquiries"
           placeholder="Search by subject, reference, or customer…"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(1);
+          }}
           className="cf-input"
         />
 
         <select
           aria-label="Filter admin inquiries by status"
           value={statusFilter}
-          onChange={(e) =>
-            setStatusFilter(e.target.value as InquiryStatus | "")
-          }
+          onChange={(e) => {
+            setStatusFilter(e.target.value as InquiryStatus | "");
+            setPage(1);
+          }}
           className="cf-input"
         >
           <option value="">All statuses</option>
@@ -121,6 +136,7 @@ export default function AdminInquiriesPage() {
             onClick={() => {
               setSearch("");
               setStatusFilter("");
+              setPage(1);
             }}
           >
             Clear filters
@@ -131,40 +147,51 @@ export default function AdminInquiriesPage() {
       {inquiries.length > 0 && (
         <div className="grid gap-5 md:grid-cols-12 md:items-start">
           {/* Queue list (hidden on mobile when an inquiry is selected) */}
-          <ul
-            className={`space-y-2.5 md:col-span-5 ${
+          <div
+            className={`space-y-3 md:col-span-5 ${
               inquiry ? "hidden md:block" : "block"
             }`}
           >
-            {inquiries.map((item) => (
-              <li key={item.id}>
-                <button
-                  className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
-                    selectedId === item.id
-                      ? "border-[#6EE7A5] bg-[#143D2E]"
-                      : "border-[#315747] bg-[#103326] hover:border-[#6EE7A5]/50 hover:bg-[#143D2E]"
-                  }`}
-                  type="button"
-                  aria-pressed={selectedId === item.id}
-                  onClick={() => setSelectedId(item.id)}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <span className="min-w-0 flex-1 break-words text-sm font-medium text-[#F5FAF7] sm:text-base">
-                      {item.subject}
+            <ul className="space-y-2.5">
+              {visibleInquiries.map((item) => (
+                <li key={item.id}>
+                  <button
+                    className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
+                      selectedId === item.id
+                        ? "border-[#6EE7A5] bg-[#143D2E]"
+                        : "border-[#315747] bg-[#103326] hover:border-[#6EE7A5]/50 hover:bg-[#143D2E]"
+                    }`}
+                    type="button"
+                    aria-pressed={selectedId === item.id}
+                    onClick={() => setSelectedId(item.id)}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <span className="min-w-0 flex-1 break-words text-sm font-medium text-[#F5FAF7] sm:text-base">
+                        {item.subject}
+                      </span>
+                      <StatusBadge status={item.status} />
+                    </div>
+                    <span className="mt-1.5 block text-xs text-[#BCD0C4]">
+                      {item.reference}
+                      {item.customerName ? ` · ${item.customerName}` : ""}
+                      {item.assignedEmployeeName
+                        ? ` · Assigned to ${item.assignedEmployeeName}`
+                        : ""}
                     </span>
-                    <StatusBadge status={item.status} />
-                  </div>
-                  <span className="mt-1.5 block text-xs text-[#BCD0C4]">
-                    {item.reference}
-                    {item.customerName ? ` · ${item.customerName}` : ""}
-                    {item.assignedEmployeeName
-                      ? ` · Assigned to ${item.assignedEmployeeName}`
-                      : ""}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
+                  </button>
+                </li>
+              ))}
+            </ul>
+
+            {totalPages > 1 && (
+              <PaginationControls
+                page={currentPage}
+                hasNextPage={hasNextPage}
+                isFetching={queue.isFetching}
+                onPageChange={setPage}
+              />
+            )}
+          </div>
 
           {/* Detail & assignment panel */}
           {inquiry ? (

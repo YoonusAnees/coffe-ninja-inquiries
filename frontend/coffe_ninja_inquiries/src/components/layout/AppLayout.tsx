@@ -76,9 +76,12 @@ function useNotificationSync(userId: string, role: UserRole) {
       socket.on("customer-reply:created", refreshInboxAndMessages);
     }
 
-    socket.connect();
+    const connectTimer = window.setTimeout(() => {
+      socket.connect();
+    }, 0);
 
     return () => {
+      window.clearTimeout(connectTimer);
       socket.off("notifications:ready", refreshInboxAndMessages);
       socket.off("notifications:changed", refreshInbox);
       socket.off("employee-reply:created", refreshInboxAndMessages);
