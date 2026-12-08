@@ -1,104 +1,110 @@
-import assert from "node:assert/strict";
 import test from "node:test";
+import assert from "node:assert/strict";
 
 import { rolebasedAccess } from "../middlewares/authorize.mjs";
 import errorMiddleware from "../middlewares/error.mjs";
 import AppError from "../utils/AppError.mjs";
 
-function createMockRes() {
-  return {
-    statusCode: 200,
-    body: null,
-    status(code) {
-      this.statusCode = code;
-      return this;
-    },
-    json(payload) {
-      this.body = payload;
-      return this;
-    },
-  };
-}
+const createMockRes = () => {
+    const res = {
+        statusCode: 200,
+        body: null,
+        status(code) {
+            this.statusCode = code;
+            return this;
+        },
+        json(payload) {
+            this.body = payload;
+            return this;
+        },
+    };
+    return res;
+};
 
-test("rolebasedAccess rejects unauthenticated requests with 401", () => {
-  const middleware = rolebasedAccess("CUSTOMER");
-  let passedError = null;
+test("rolebasedAccess rejects unauthenticated requests with 401 AppError", () => {
+    const middleware = rolebasedAccess("ADMIN");
+    const req = {};
+    let passedError = null;
 
-  middleware({}, {}, (err) => {
-    passedError = err;
-  });
+    middleware(req, {}, (err) => {
+        passedError = err;
+    });
 
-  assert.ok(passedError instanceof AppError);
-  assert.equal(passedError.statusCode, 401);
+    assert.ok(passedError instanceof AppError);
+    assert.equal(passedError.statusCode, 401);
+    assert.equal(passedError.message, "PleaseSign In");
 });
 
-test("rolebasedAccess rejects disallowed roles", () => {
-  const middleware = rolebasedAccess("CUSTOMER");
-  let passedError = null;
+test("rolebasedAccess rejects users without a permitted role", () => {
+    const middleware = rolebasedAccess("ADMIN", "EMPLOYEE");
+    const req = { user: { id: "user-1", role: "CUSTOMER" } };
+    let passedError = null;
 
-  middleware({ user: { id: "u1", role: "EMPLOYEE" } }, {}, (err) => {
-    passedError = err;
-  });
+    middleware(req, {}, (err) => {
+        passedError = err;
+    });
 
-  assert.ok(passedError instanceof AppError);
-  assert.equal(passedError.statusCode, 401);
-  assert.equal(passedError.message, "No Permission");
+    assert.ok(passedError instanceof AppError);
+    assert.equal(passedError.statusCode, 401);
+    assert.equal(passedError.message, "No Permission");
 });
 
-test("rolebasedAccess allows matching role", () => {
-  const middleware = rolebasedAccess("CUSTOMER", "EMPLOYEE");
-  let passedError;
+test("rolebasedAccess allows users with a permitted role", () => {
+    const middleware = rolebasedAccess("ADMIN", "EMPLOYEE");
+    const req = { user: { id: "user-2", role: "EMPLOYEE" } };
+    let nextCalled = false;
+    let passedError = null;
 
-  middleware({ user: { id: "u1", role: "EMPLOYEE" } }, {}, (err) => {
-    passedError = err;
-  });
+    middleware(req, {}, (err) => {
+        nextCalled = true;
+        passedError = err;
+    });
 
-  assert.equal(passedError, undefined);
+    assert.equal(nextCalled, true);
+    assert.equal(passedError, undefined);
 });
 
-test("errorMiddleware formats AppError, ZodError, and PostgreSQL errors", () => {
-  const originalConsoleError = console.error;
-  console.error = () => {};
+test("errorMiddleware maps AppError, ZodError, and PostgreSQL errors cleanly", () => {
+    const originalConsoleError = console.error;
+    console.error = () => {};
 
-  try {
-    const appRes = createMockRes();
-    errorMiddleware(new AppError("Inquiry not found.", 404), {}, appRes, () => {});
-    assert.equal(appRes.statusCode, 404);
-    assert.deepEqual(appRes.body, {
-      success: false,
-      message: "Inquiry not found.",
-    });
+    try {
+        const appRes = createMockRes();
+        errorMiddleware(new AppError("Conflict detected", 409), {}, appRes, () => {});
+        assert.equal(appRes.statusCode, 409);
+        assert.deepEqual(appRes.body, {
+            success: false,
+            message: "Conflict detected",
+        });
 
-    const zodRes = createMockRes();
-    errorMiddleware(
-      { name: "ZodError", issues: [{ message: "Subject is required" }] },
-      {},
-      zodRes,
-      () => {},
-    );
-    assert.equal(zodRes.statusCode, 400);
-    assert.deepEqual(zodRes.body, {
-      success: false,
-      message: "Subject is required",
-    });
+        const zodRes = createMockRes();
+        const zodErr = new Error("Validation");
+        zodErr.name = "ZodError";
+        zodErr.issues = [{ message: "Subject is required" }];
+        errorMiddleware(zodErr, {}, zodRes, () => {});
+        assert.equal(zodRes.statusCode, 400);
+        assert.deepEqual(zodRes.body, {
+            success: false,
+            message: "Subject is required",
+        });
 
-    const dupRes = createMockRes();
-    errorMiddleware({ cause: { code: "23505" } }, {}, dupRes, () => {});
-    assert.equal(dupRes.statusCode, 409);
-    assert.deepEqual(dupRes.body, {
-      success: false,
-      message: "Duplicate value already exists.",
-    });
+        const pgUniqueRes = createMockRes();
+        errorMiddleware({ cause: { code: "23505" } }, {}, pgUniqueRes, () => {});
+        assert.equal(pgUniqueRes.statusCode, 409);
+        assert.deepEqual(pgUniqueRes.body, {
+            success: false,
+            message: "Duplicate value already exists.",
+        });
 
-    const uuidRes = createMockRes();
-    errorMiddleware({ code: "22P02" }, {}, uuidRes, () => {});
-    assert.equal(uuidRes.statusCode, 400);
-    assert.deepEqual(uuidRes.body, {
-      success: false,
-      message: "Invalid ID format.",
-    });
-  } finally {
-    console.error = originalConsoleError;
-  }
+        const pgInvalidIdRes = createMockRes();
+        errorMiddleware({ code: "22P02" }, {}, pgInvalidIdRes, () => {});
+        assert.equal(pgInvalidIdRes.statusCode, 400);
+        assert.deepEqual(pgInvalidIdRes.body, {
+            success: false,
+            message: "Invalid ID format.",
+        });
+    } finally {
+        console.error = originalConsoleError;
+    }
 });
 

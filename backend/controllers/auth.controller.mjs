@@ -1,4 +1,5 @@
-import { registerUser, loginUser, getCurrentUser, listAllCustomers, } from "../services/auth.service.mjs";
+import { registerUser, loginUser, getCurrentUser, listAllCustomers, listAllEmployee, setEmployeeActiveStatus } from "../services/auth.service.mjs";
+import { extractRequestToken } from "../middlewares/authenticate.mjs";
 import { authCookiesOptions, buildTokenCookie } from "../utils/jwtToken.mjs";
 import AppError from "../utils/AppError.mjs";
 
@@ -36,7 +37,7 @@ export const login = async (req, res, next) => {
 
 
 export const logout = async (req, res, next) => {
-    const { token } = req.cookies;
+    const token = extractRequestToken(req);
     if (!token) {
         return next(new AppError("No user is looged In", 401));
     }
@@ -83,4 +84,35 @@ export const getAllCustomer = async (req, res, next) => {
         return next(error)
     }
 }
+
+export const getAllEmployee = async (req, res, next) => {
+    try {
+        const { employees, pagination } = await listAllEmployee(req.query);
+        res.set("Cache-Control", "no-store");
+
+        return res.status(200).json({
+            success: true,
+            message: "Employees Fetched",
+            data: { employees, pagination },
+        });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+export const updateEmployeeStatus = async (req, res, next) => {
+    try {
+        const updatedEmployee = await setEmployeeActiveStatus(req.params.id, req.body);
+
+        return res.status(200).json({
+            success: true,
+            message: updatedEmployee.isActive
+                ? "Employee reactivated."
+                : "Employee deactivated.",
+            data: { employee: updatedEmployee },
+        });
+    } catch (error) {
+        return next(error);
+    }
+};
 

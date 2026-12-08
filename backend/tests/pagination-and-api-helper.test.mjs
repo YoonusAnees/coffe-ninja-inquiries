@@ -1,61 +1,68 @@
-import assert from "node:assert/strict";
 import test from "node:test";
+import assert from "node:assert/strict";
 
-import { APIHelper } from "../utils/apiHelper.mjs";
 import { parsePagination } from "../utils/pagination.mjs";
+import { APIHelper } from "../utils/apiHelper.mjs";
 
-test("parsePagination applies defaults and coerces valid query params", () => {
-  assert.deepEqual(parsePagination({}), {
-    page: 1,
-    limit: 10,
-    offset: 0,
-  });
+test("parsePagination applies defaults and computes offset", () => {
+    assert.deepEqual(parsePagination({}), {
+        page: 1,
+        limit: 10,
+        offset: 0,
+    });
 
-  assert.deepEqual(parsePagination({ page: "3", limit: "10" }), {
-    page: 3,
-    limit: 10,
-    offset: 20,
-  });
+    assert.deepEqual(parsePagination({ page: "3", limit: "4" }), {
+        page: 3,
+        limit: 4,
+        offset: 8,
+    });
 });
 
-test("parsePagination rejects out-of-range page or limit", () => {
-  assert.throws(() => parsePagination({ page: 0 }));
-  assert.throws(() => parsePagination({ limit: 101 }));
+test("parsePagination rejects out-of-range page and limit values", () => {
+    assert.throws(() => parsePagination({ page: 0 }));
+    assert.throws(() => parsePagination({ limit: 11 }));
 });
 
-test("APIHelper builds search, filter, and slices pagination with hasNextPage", async () => {
-  const captured = {};
-  const fakeQuery = {
-    where(condition) {
-      captured.where = condition;
-      return this;
-    },
-    limit(val) {
-      captured.limit = val;
-      return this;
-    },
-    async offset(val) {
-      captured.offset = val;
-      return [{ id: 1 }, { id: 2 }, { id: 3 }];
-    },
-  };
+test("APIHelper applies search/filter and computes hasNextPage from limit + 1 rows", async () => {
+    let capturedLimit = null;
+    let capturedOffset = null;
 
-  const result = await new APIHelper(fakeQuery, {
-    page: 2,
-    limit: 2,
-    search: "100%_test",
-    status: "NEW",
-  })
-    .search({ name: "subject" })
-    .filter({ status: { name: "status" } })
-    .pagination();
+    const fakeQuery = {
+        where() {
+            return this;
+        },
+        limit(val) {
+            capturedLimit = val;
+            return this;
+        },
+        offset(val) {
+            capturedOffset = val;
+            return Promise.resolve([
+                { id: "1" },
+                { id: "2" },
+                { id: "3" },
+            ]);
+        },
+    };
 
-  assert.equal(captured.limit, 3);
-  assert.equal(captured.offset, 2);
-  assert.deepEqual(result.rows, [{ id: 1 }, { id: 2 }]);
-  assert.deepEqual(result.pagination, {
-    page: 2,
-    limit: 2,
-    hasNextPage: true,
-  });
+    const initialConditions = ["base-condition"];
+    const result = await new APIHelper(
+        fakeQuery,
+        { page: 2, limit: 2, search: "100%_test", status: "OPEN" },
+        initialConditions,
+    )
+        .search("subject_col")
+        .filter({ status: "status_col" })
+        .pagination();
+
+    assert.equal(initialConditions.length, 1);
+    assert.equal(capturedLimit, 3);
+    assert.equal(capturedOffset, 2);
+    assert.equal(result.rows.length, 2);
+    assert.deepEqual(result.pagination, {
+        page: 2,
+        limit: 2,
+        hasNextPage: true,
+    });
 });
+
