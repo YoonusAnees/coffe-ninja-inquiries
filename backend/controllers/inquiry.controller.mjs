@@ -53,7 +53,7 @@ export const getAdminInquiries = async (req, res, next) => {
         res.set("Cache-Control", "no-store");
         return res.status(200).json({
             success: true,
-            message: "Admin Inquires fetched",
+            message: "Admin inquiries fetched",
             data: { inquiries }
         })
 
@@ -84,7 +84,7 @@ export const updatedInquiryAssignment = async (req, res, next) => {
         const inquiry = await assignInquiry(req.params.id, req.user.id, req.body);
         return res.status(200).json({
             success: true,
-            message: "Inqury assignment saved",
+            message: "Inquiry assignment saved",
             data: { inquiry }
         });
 
@@ -97,9 +97,10 @@ export const listAssignedInquires = async (req, res, next) => {
 
     try {
         const { inquiries, pagination } = await getAssignedInquires(req.user.id, req.query)
+        res.set("Cache-Control", "no-store");
         return res.status(200).json({
             success: true,
-            messsage: "Assigned inquires fetched",
+            message: "Assigned inquires fetched",
             data: { inquiries, pagination }
         })
 
@@ -111,12 +112,12 @@ export const listAssignedInquires = async (req, res, next) => {
 export const showAssignedInquiry = async (req, res, next) => {
     try {
 
-        const inquires = await getAssignedInquiry(req.params.id, req.user.id);
+        const inquiry = await getAssignedInquiry(req.params.id, req.user.id);
         res.set("Cache-Control", "no-store");
         return res.status(200).json({
             success: true,
-            message: "Assigned Inquiry Fetched",
-            data: { inquires }
+            message: "Assigned inquiry fetched",
+            data: { inquiry }
         })
 
 

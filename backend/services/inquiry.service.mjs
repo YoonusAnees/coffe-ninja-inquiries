@@ -480,8 +480,20 @@ export const updateAssignedInquiryStatus = async (inquiryId, employeeId, data) =
                 version: inquiry.version + 1,
                 updatedAt: new Date(),
             })
-            .where(eq(inquiries.id, id))
+            .where(
+                and(
+                    eq(inquiries.id, id),
+                    eq(inquiries.assignedEmployeeId, employeeId),
+                ),
+            )
             .returning();
+
+        if (!updatedInquiry) {
+            throw new AppError(
+                "Inquiry not found or no longer assigned to you.",
+                404,
+            );
+        }
 
         await t.insert(statusHistory).values({
             inquiryId: id,
