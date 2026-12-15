@@ -231,8 +231,8 @@ export const inquiriesApi = baseApi.injectEndpoints({
     getAssignedInquiry: builder.query<AssignedInquiryDetails, string>({
       query: (id) => `inquiry/assigned/${encodeURIComponent(id)}`,
       transformResponse: (
-        response: ApiResponse<{ inquires: AssignedInquiryDetails }>,
-      ) => response.data.inquires,
+        response: ApiResponse<{ inquiry: AssignedInquiryDetails }>,
+      ) => response.data.inquiry,
       providesTags: (_result, _error, id) => [{ type: "Inquiry", id }],
     }),
 
