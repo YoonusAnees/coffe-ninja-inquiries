@@ -1,71 +1,53 @@
-import { and, asc, desc, eq } from "drizzle-orm";
-import { db } from "../config/db/db.mjs"
-import { inquiries, inquiryPriorityEnum, inquiryStatusEnum } from "../config/db/schema/schema.inquiries.mjs";
-import { z } from "zod"
-import AppError from "../utils/AppError.mjs";
-import { customer } from "../config/db/schema/schema.customers.mjs";
-import { employee } from "../config/db/schema/schema.employees.mjs";
-import { users } from "../config/db/schema/schema.users.mjs";
-import { assignments } from "../config/db/schema/schema.assignments.mjs";
-import { statusHistory } from "../config/db/schema/schema.statusHistory.mjs";
-import { notifications } from "../config/db/schema/schema.notifications.mjs";
 import { notifyEmployeeInboxChanged } from "../config/notificationSocket.mjs";
-import { APIHelper } from "../utils/apiHelper.mjs";
-import { paginationSchema } from "../utils/pagination.mjs";
-import { buildCacheKey, getOrSetCache, invalidateCache, invalidateCachePattern } from "../utils/cache.mjs";
+import {
+    findAllAdminInquiries,
+    findAssignedInquiriesPaginated,
+    findAssignedInquiryById,
+    findAssignedInquiryForUpdate,
+    findCustomerInquiriesPaginated,
+    findCustomerInquiryById,
+    findInquiryByIdForUpdate,
+    findResolvedInquiryForUpdate,
+    insertAssignment,
+    insertInquiry,
+    insertStatusHistory,
+    updateAssignedInquiryById,
+    updateInquiryById,
+} from "../repositories/inquiry.repository.mjs";
+import { insertNotification } from "../repositories/notification.repository.mjs";
+import { withTransaction } from "../repositories/transaction.mjs";
+import {
+    findAssignableEmployeesPaginated,
+    findEmployeeAssigneeForShare,
+} from "../repositories/user.repository.mjs";
+import AppError from "../utils/AppError.mjs";
+import {
+    buildCacheKey,
+    getOrSetCache,
+    invalidateCache,
+    invalidateCachePattern,
+} from "../utils/cache.mjs";
+import {
+    assignableEmployeeQuerySchema,
+    assignedInquiryQuerySchema,
+    assignInquirySchema,
+    createInquirySchema,
+    employeeInquiryStatusSchema,
+    inquiryIdSchema,
+    myInquiryQuerySchema,
+    resolvedActionSchema,
+} from "../utils/validation/inquiry.validation.mjs";
 import { REPORT_CACHE_KEYS } from "./report.service.mjs";
 
 const ADMIN_INQUIRIES_CACHE_KEY = "inquiries:admin:all";
 const LIST_CACHE_TTL_SECONDS = 60;
 const ASSIGNABLE_EMPLOYEES_TTL_SECONDS = 300;
 
-
-const myInquiryQuerySchema = paginationSchema.extend({
-    search: z.string().trim().max(150).optional(),
-    status: z.enum(inquiryStatusEnum.enumValues).optional(),
-}).strict();
-
-const assignableEmployeeQuerySchema = paginationSchema.extend({
-    search: z.string().trim().max(150).optional(),
-}).strict();
-
-const assignedInquiryQuerySchema = paginationSchema.extend({
-    search: z.string().trim().max(150).optional(),
-    status: z.enum(inquiryStatusEnum.enumValues).optional(),
-    priority: z.enum(inquiryPriorityEnum.enumValues).optional(),
-}).strict();
-
-
-const createInquirySchema = z.object({
-    subject: z.string().trim().min(1).max(150),
-    description: z.string().trim().min(1).max(5000),
-}).strict();
-
-const assignInquirySchema = z.object({
-    employeeId: z.string().uuid(),
-    priority: z.enum(inquiryPriorityEnum.enumValues).optional(),
-    version: z.number().int().positive(),
-}).strict();
-
-const inquiryIdSchema = z.string().uuid();
-
-
-const employeeStatusSchema = z.object({
-    status: z.enum(["IN_PROGRESS", "WAITING_FOR_CUSTOMER", "RESOLVED"]),
-    version: z.number().int().positive(),
-}).strict();
-
-
-const resolvedActionSchema = z.object({
-    version: z.number().int().positive(),
-}).strict();
-
 const allowedEmployeeTransitions = {
     ASSIGNED: ["IN_PROGRESS"],
     IN_PROGRESS: ["WAITING_FOR_CUSTOMER", "RESOLVED"],
     WAITING_FOR_CUSTOMER: ["IN_PROGRESS", "RESOLVED"],
 };
-
 
 const formatInquiry = ({ number, ...inquiryDetails }) => {
     const year = inquiryDetails.createdAt.getUTCFullYear();
@@ -77,60 +59,28 @@ const formatInquiry = ({ number, ...inquiryDetails }) => {
     };
 };
 
-
 export const createInqury = async (customerId, data) => {
-
     const { subject, description } = createInquirySchema.parse(data);
 
-    const [inquiry] = await db
-        .insert(inquiries)
-        .values({
-            customerId,
-            subject,
-            description
-        }).returning({
-            id: inquiries.id,
-            number: inquiries.number,
-            subject: inquiries.subject,
-            description: inquiries.description,
-            status: inquiries.status,
-            priority: inquiries.priority,
-            createdAt: inquiries.createdAt,
-        });
-
+    const inquiry = await insertInquiry({ customerId, subject, description });
     const formatted = formatInquiry(inquiry);
 
     await Promise.all([
         invalidateCachePattern(`inquiries:customer:${customerId}:*`),
-        invalidateCache(ADMIN_INQUIRIES_CACHE_KEY, REPORT_CACHE_KEYS.INQUIRY_STATUS)
+        invalidateCache(
+            ADMIN_INQUIRIES_CACHE_KEY,
+            REPORT_CACHE_KEYS.INQUIRY_STATUS,
+        ),
     ]);
 
     return formatted;
-
 };
-
 
 export const listMyInquiries = async (customerId, queryString = {}) => {
     const params = myInquiryQuerySchema.parse(queryString);
 
     const runQuery = async () => {
-        const query = db
-            .select({
-                id: inquiries.id,
-                number: inquiries.number,
-                subject: inquiries.subject,
-                status: inquiries.status,
-                createdAt: inquiries.createdAt,
-            })
-            .from(inquiries)
-            .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
-
-        const customerOwnsInquiry = eq(inquiries.customerId, customerId);
-
-        const result = await new APIHelper(query, params, [customerOwnsInquiry])
-            .search(inquiries.subject)
-            .filter({ status: inquiries.status })
-            .pagination();
+        const result = await findCustomerInquiriesPaginated(customerId, params);
 
         return {
             inquiries: result.rows.map(formatInquiry),
@@ -152,86 +102,32 @@ export const listMyInquiries = async (customerId, queryString = {}) => {
 };
 
 export const getMyInquryById = async (customerId, dataId) => {
-
     const inquiryId = inquiryIdSchema.parse(dataId);
-    const [inquiry] = await db
-        .select({
-            id: inquiries.id,
-            number: inquiries.number,
-            subject: inquiries.subject,
-            description: inquiries.description,
-            status: inquiries.status,
-            createdAt: inquiries.createdAt
-        })
-        .from(inquiries)
-        .where(
-            and(
-                eq(inquiries.id, inquiryId),
-                eq(inquiries.customerId, customerId),
-            )
-        ).limit(1);
+    const inquiry = await findCustomerInquiryById(inquiryId, customerId);
 
     if (!inquiry) {
-        throw new AppError("Inquiry not Found", 404)
+        throw new AppError("Inquiry not Found", 404);
     }
 
-    return formatInquiry(inquiry)
-}
+    return formatInquiry(inquiry);
+};
 
 export const inquriesAdmin = async () => {
-    return getOrSetCache(ADMIN_INQUIRIES_CACHE_KEY, LIST_CACHE_TTL_SECONDS, async () => {
-
-        const inquiry = await db
-            .select({
-                id: inquiries.id,
-                number: inquiries.number,
-                subject: inquiries.subject,
-                status: inquiries.status,
-                priority: inquiries.priority,
-                customerName: customer.fullName,
-                assignedEmployeeId: inquiries.assignedEmployeeId,
-                assignedEmployeeName: employee.fullName,
-                version: inquiries.version,
-                createdAt: inquiries.createdAt,
-            }).from(inquiries)
-            .innerJoin(customer, eq(customer.userId, inquiries.customerId))
-            .leftJoin(employee, eq(employee.userId, inquiries.assignedEmployeeId))
-            .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
-        return inquiry.map(formatInquiry)
-    })
-
-}
-
+    return getOrSetCache(
+        ADMIN_INQUIRIES_CACHE_KEY,
+        LIST_CACHE_TTL_SECONDS,
+        async () => {
+            const rows = await findAllAdminInquiries();
+            return rows.map(formatInquiry);
+        },
+    );
+};
 
 export const listAssignableEmployee = async (queryString = {}) => {
     const params = assignableEmployeeQuerySchema.parse(queryString);
 
-    const runQuery = async () => {
-        const query = db
-            .select({
-                id: users.id,
-                fullName: employee.fullName,
-                email: users.email,
-            })
-            .from(employee)
-            .innerJoin(users, eq(users.id, employee.userId))
-            .orderBy(asc(employee.fullName), asc(users.id));
-
-        const result = await new APIHelper(query, params, [
-            eq(users.role, "EMPLOYEE"),
-            eq(users.isActive, true),
-        ])
-            .search(employee.fullName)
-            .pagination();
-
-        return {
-            employees: result.rows,
-            pagination: result.pagination,
-        };
-    };
-
     if (params.search) {
-        return runQuery();
+        return findAssignableEmployeesPaginated(params);
     }
 
     const cacheKey = buildCacheKey("employees:assignable", {
@@ -239,20 +135,17 @@ export const listAssignableEmployee = async (queryString = {}) => {
         limit: params.limit,
     });
 
-    return getOrSetCache(cacheKey, ASSIGNABLE_EMPLOYEES_TTL_SECONDS, runQuery);
+    return getOrSetCache(cacheKey, ASSIGNABLE_EMPLOYEES_TTL_SECONDS, () =>
+        findAssignableEmployeesPaginated(params),
+    );
 };
-
 
 export const assignInquiry = async (inquiryId, adminId, data) => {
     const id = inquiryIdSchema.parse(inquiryId);
     const { employeeId, priority, version } = assignInquirySchema.parse(data);
 
-    const txResult = await db.transaction(async (t) => {
-        const [inquiry] = await t
-            .select()
-            .from(inquiries)
-            .where(eq(inquiries.id, id))
-            .for("update");
+    const txResult = await withTransaction(async (tx) => {
+        const inquiry = await findInquiryByIdForUpdate(id, tx);
 
         if (!inquiry) {
             throw new AppError("Inquiry not Found", 404);
@@ -270,15 +163,7 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
             throw new AppError("Inquiry CLOSED", 409);
         }
 
-        const [assignee] = await t
-            .select({
-                role: users.role,
-                isActive: users.isActive,
-            })
-            .from(employee)
-            .innerJoin(users, eq(users.id, employee.userId))
-            .where(eq(employee.userId, employeeId))
-            .for("share");
+        const assignee = await findEmployeeAssigneeForShare(employeeId, tx);
 
         if (!assignee || assignee.role !== "EMPLOYEE" || !assignee.isActive) {
             throw new AppError("Not an Employee", 400);
@@ -296,39 +181,44 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
             };
         }
 
-        const [updatedInquiry] = await t
-            .update(inquiries)
-            .set({
+        const updatedInquiry = await updateInquiryById(
+            id,
+            {
                 assignedEmployeeId: employeeId,
                 priority: nextPriority,
                 status: nextStatus,
                 version: inquiry.version + 1,
                 updatedAt: new Date(),
-            })
-            .where(eq(inquiries.id, id))
-            .returning();
+            },
+            tx,
+        );
 
         if (employeeChanged) {
-            await t.insert(assignments).values({
-                inquiryId: id,
-                employeeId,
-                assignedBy: adminId,
-            });
+            await insertAssignment(
+                { inquiryId: id, employeeId, assignedBy: adminId },
+                tx,
+            );
 
-            await t.insert(notifications).values({
-                recipientId: employeeId,
-                inquiryId: id,
-                type: "INQUIRY_ASSIGNED",
-            });
+            await insertNotification(
+                {
+                    recipientId: employeeId,
+                    inquiryId: id,
+                    type: "INQUIRY_ASSIGNED",
+                },
+                tx,
+            );
         }
 
         if (statusChanged) {
-            await t.insert(statusHistory).values({
-                inquiryId: id,
-                changedBy: adminId,
-                fromStatus: inquiry.status,
-                toStatus: nextStatus,
-            });
+            await insertStatusHistory(
+                {
+                    inquiryId: id,
+                    changedBy: adminId,
+                    fromStatus: inquiry.status,
+                    toStatus: nextStatus,
+                },
+                tx,
+            );
         }
 
         return {
@@ -356,7 +246,9 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
             txResult.previousEmployeeId !== employeeId
         ) {
             invalidations.push(
-                invalidateCachePattern(`inquiries:employee:${txResult.previousEmployeeId}:*`),
+                invalidateCachePattern(
+                    `inquiries:employee:${txResult.previousEmployeeId}:*`,
+                ),
             );
         }
 
@@ -370,32 +262,11 @@ export const assignInquiry = async (inquiryId, adminId, data) => {
     return txResult.inquiry;
 };
 
-
 export const getAssignedInquires = async (employeeId, queryString = {}) => {
     const params = assignedInquiryQuerySchema.parse(queryString);
 
     const runQuery = async () => {
-        const query = db
-            .select({
-                id: inquiries.id,
-                number: inquiries.number,
-                subject: inquiries.subject,
-                status: inquiries.status,
-                priority: inquiries.priority,
-                createdAt: inquiries.createdAt,
-            })
-            .from(inquiries)
-            .orderBy(desc(inquiries.createdAt), desc(inquiries.number));
-
-        const result = await new APIHelper(query, params, [
-            eq(inquiries.assignedEmployeeId, employeeId),
-        ])
-            .search(inquiries.subject)
-            .filter({
-                status: inquiries.status,
-                priority: inquiries.priority,
-            })
-            .pagination();
+        const result = await findAssignedInquiriesPaginated(employeeId, params);
 
         return {
             inquiries: result.rows.map(formatInquiry),
@@ -419,46 +290,21 @@ export const getAssignedInquires = async (employeeId, queryString = {}) => {
 
 export const getAssignedInquiry = async (inquiryId, employeeId) => {
     const id = inquiryIdSchema.parse(inquiryId);
-    const [inquiry] = await db
-        .select({
-            id: inquiries.id,
-            number: inquiries.number,
-            subject: inquiries.subject,
-            description: inquiries.description,
-            status: inquiries.status,
-            priority: inquiries.priority,
-            version: inquiries.version,
-            createdAt: inquiries.createdAt
-
-        }).from(inquiries)
-        .where(
-            and(eq(inquiries.id, id),
-                eq(inquiries.assignedEmployeeId, employeeId)
-            )
-        ).limit(1);
+    const inquiry = await findAssignedInquiryById(id, employeeId);
 
     if (!inquiry) {
         throw new AppError("Inquiry not found", 404);
     }
 
-    return formatInquiry(inquiry)
-}
+    return formatInquiry(inquiry);
+};
 
 export const updateAssignedInquiryStatus = async (inquiryId, employeeId, data) => {
     const id = inquiryIdSchema.parse(inquiryId);
-    const { status, version } = employeeStatusSchema.parse(data);
+    const { status, version } = employeeInquiryStatusSchema.parse(data);
 
-    const txResult = await db.transaction(async (t) => {
-        const [inquiry] = await t
-            .select()
-            .from(inquiries)
-            .where(
-                and(
-                    eq(inquiries.id, id),
-                    eq(inquiries.assignedEmployeeId, employeeId),
-                ),
-            )
-            .for("update");
+    const txResult = await withTransaction(async (tx) => {
+        const inquiry = await findAssignedInquiryForUpdate(id, employeeId, tx);
 
         if (!inquiry) {
             throw new AppError("Inquiry not found.", 404);
@@ -473,22 +319,33 @@ export const updateAssignedInquiryStatus = async (inquiryId, employeeId, data) =
             throw new AppError("This status change is not allowed.", 409);
         }
 
-        const [updatedInquiry] = await t
-            .update(inquiries)
-            .set({
+        const updatedInquiry = await updateAssignedInquiryById(
+            id,
+            employeeId,
+            {
                 status,
                 version: inquiry.version + 1,
                 updatedAt: new Date(),
-            })
-            .where(eq(inquiries.id, id))
-            .returning();
+            },
+            tx,
+        );
 
-        await t.insert(statusHistory).values({
-            inquiryId: id,
-            changedBy: employeeId,
-            fromStatus: inquiry.status,
-            toStatus: status,
-        });
+        if (!updatedInquiry) {
+            throw new AppError(
+                "Inquiry not found or no longer assigned to you.",
+                404,
+            );
+        }
+
+        await insertStatusHistory(
+            {
+                inquiryId: id,
+                changedBy: employeeId,
+                fromStatus: inquiry.status,
+                toStatus: status,
+            },
+            tx,
+        );
 
         return {
             inquiry: formatInquiry(updatedInquiry),
@@ -509,7 +366,6 @@ export const updateAssignedInquiryStatus = async (inquiryId, employeeId, data) =
     return txResult.inquiry;
 };
 
-
 const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) => {
     if (admin.role !== "ADMIN") {
         throw new AppError("Only admins can reopen or close inquiries.", 403);
@@ -518,17 +374,8 @@ const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) =
     const id = inquiryIdSchema.parse(inquiryId);
     const { version } = resolvedActionSchema.parse(data);
 
-    const txResult = await db.transaction(async (tx) => {
-        const [inquiry] = await tx
-            .select({
-                customerId: inquiries.customerId,
-                assignedEmployeeId: inquiries.assignedEmployeeId,
-                status: inquiries.status,
-                version: inquiries.version,
-            })
-            .from(inquiries)
-            .where(eq(inquiries.id, id))
-            .for("update");
+    const txResult = await withTransaction(async (tx) => {
+        const inquiry = await findResolvedInquiryForUpdate(id, tx);
 
         if (!inquiry) {
             throw new AppError("Inquiry not found.", 404);
@@ -542,22 +389,25 @@ const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) =
             throw new AppError("This action requires a resolved inquiry.", 409);
         }
 
-        const [updatedInquiry] = await tx
-            .update(inquiries)
-            .set({
+        const updatedInquiry = await updateInquiryById(
+            id,
+            {
                 status: nextStatus,
                 version: inquiry.version + 1,
                 updatedAt: new Date(),
-            })
-            .where(eq(inquiries.id, id))
-            .returning();
+            },
+            tx,
+        );
 
-        await tx.insert(statusHistory).values({
-            inquiryId: id,
-            changedBy: admin.id,
-            fromStatus: inquiry.status,
-            toStatus: updatedInquiry.status,
-        });
+        await insertStatusHistory(
+            {
+                inquiryId: id,
+                changedBy: admin.id,
+                fromStatus: inquiry.status,
+                toStatus: updatedInquiry.status,
+            },
+            tx,
+        );
 
         return {
             inquiry: formatInquiry(updatedInquiry),
@@ -577,7 +427,9 @@ const changeResolvedInquiryStatus = async (inquiryId, admin, data, nextStatus) =
 
     if (txResult.assignedEmployeeId) {
         invalidations.push(
-            invalidateCachePattern(`inquiries:employee:${txResult.assignedEmployeeId}:*`),
+            invalidateCachePattern(
+                `inquiries:employee:${txResult.assignedEmployeeId}:*`,
+            ),
         );
     }
 
@@ -591,4 +443,3 @@ export const reopenInquiry = (inquiryId, admin, data) =>
 
 export const closeInquiry = (inquiryId, admin, data) =>
     changeResolvedInquiryStatus(inquiryId, admin, data, "CLOSED");
-

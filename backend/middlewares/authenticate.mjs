@@ -1,17 +1,8 @@
-import { eq } from "drizzle-orm";
-import { z } from "zod";
-
-import { db } from "../config/db/db.mjs";
-import { users } from "../config/db/schema/schema.users.mjs";
-import { customer } from "../config/db/schema/schema.customers.mjs";
-import { employee } from "../config/db/schema/schema.employees.mjs";
+import { findAuthProfileById } from "../repositories/user.repository.mjs";
 import AppError from "../utils/AppError.mjs";
-import { verifyToken } from "../utils/token.mjs";
 import { getOrSetCache } from "../utils/cache.mjs";
-
-const tokenPayloadSchema = z.object({
-    id: z.string().uuid(),
-});
+import { isTokenRevoked, verifyToken } from "../utils/token.mjs";
+import { tokenPayloadSchema } from "../utils/validation/auth.validation.mjs";
 
 const AUTH_USER_TTL_SECONDS = 30;
 
@@ -62,37 +53,14 @@ export const resolveUserFromToken = async (token) => {
         throw new AppError("Invalid session. Please sign in again.", 401);
     }
 
+    if (await isTokenRevoked(token)) {
+        throw new AppError("Your session has ended. Please sign in again.", 401);
+    }
+
     const user = await getOrSetCache(
         getAuthUserCacheKey(payload.data.id),
         AUTH_USER_TTL_SECONDS,
-        async () => {
-            const [dbUser] = await db
-                .select({
-                    id: users.id,
-                    email: users.email,
-                    role: users.role,
-                    isActive: users.isActive,
-                    customerFullName: customer.fullName,
-                    employeeFullName: employee.fullName,
-                })
-                .from(users)
-                .leftJoin(customer, eq(customer.userId, users.id))
-                .leftJoin(employee, eq(employee.userId, users.id))
-                .where(eq(users.id, payload.data.id))
-                .limit(1);
-
-            if (!dbUser) {
-                return null;
-            }
-
-            return {
-                id: dbUser.id,
-                email: dbUser.email,
-                role: dbUser.role,
-                isActive: dbUser.isActive,
-                fullName: dbUser.customerFullName ?? dbUser.employeeFullName ?? "",
-            };
-        },
+        () => findAuthProfileById(payload.data.id),
     );
 
     if (!user || !user.isActive) {

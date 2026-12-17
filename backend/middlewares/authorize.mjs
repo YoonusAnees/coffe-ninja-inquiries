@@ -7,7 +7,7 @@ export const rolebasedAccess = (...roles) => {
         }
 
         if (!roles.includes(req.user.role)) {
-            return next(new AppError("No Permission", 401));
+            return next(new AppError("No Permission", 403));
         }
         return next();
     }

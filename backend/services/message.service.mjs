@@ -1,55 +1,38 @@
-import z from "zod";
-import { messages } from "../config/db/schema/schema.messages.mjs";
-import { db } from "../config/db/db.mjs";
-import { inquiries } from "../config/db/schema/schema.inquiries.mjs";
-import { customer } from "../config/db/schema/schema.customers.mjs";
-import { employee } from "../config/db/schema/schema.employees.mjs";
-import { users } from "../config/db/schema/schema.users.mjs";
-import AppError from "../utils/AppError.mjs";
-import { and, asc, eq, sql } from "drizzle-orm";
-import { notifications } from "../config/db/schema/schema.notifications.mjs";
 import {
-    notifyEmployeeOfCustomerReply,
     notifyCustomerOfEmployeeReply,
+    notifyEmployeeOfCustomerReply,
 } from "../config/notificationSocket.mjs";
-import { attachments } from "../config/db/schema/schema.attachments.mjs";
+import { insertAttachment } from "../repositories/attachment.repository.mjs";
 import {
-    validateReplyAttachment,
-    uploadReplyAttachment,
+    findInternalNotesByInquiry,
+    findMessageWithAuthorById,
+    findPublicEmployeeMessageInInquiry,
+    findPublicRepliesByInquiry,
+    findWritableInquiry,
+    insertMessage,
+} from "../repositories/message.repository.mjs";
+import { insertNotification } from "../repositories/notification.repository.mjs";
+import { withTransaction } from "../repositories/transaction.mjs";
+import AppError from "../utils/AppError.mjs";
+import { inquiryIdSchema } from "../utils/validation/inquiry.validation.mjs";
+import {
+    customerReplySchema,
+    messageBodySchema,
+} from "../utils/validation/message.validation.mjs";
+import {
     deleteUploadedAttachment,
+    uploadReplyAttachment,
+    validateReplyAttachment,
 } from "./attachment.service.mjs";
 
-const inquiryIdSchema = z.string().uuid();
-
-const messageBodySchema = z
-    .object({
-        body: z.string().trim().min(1).max(50000),
-    })
-    .strict();
-
-const customerReplySchema = messageBodySchema.extend({
-    replyToMessageId: z.string().uuid().optional(),
-});
-
-const getWritableInquiry = async ({
-    database,
-    inquiryId,
-    authorId,
-    accessColumn,
-    visibility,
-    lock = false,
-}) => {
-    const query = database
-        .select({
-            id: inquiries.id,
-            status: inquiries.status,
-            customerId: inquiries.customerId,
-            assignedEmployeeId: inquiries.assignedEmployeeId,
-        })
-        .from(inquiries)
-        .where(and(eq(inquiries.id, inquiryId), eq(accessColumn, authorId)));
-
-    const [inquiry] = lock ? await query.for("update") : await query;
+const ensureWritableInquiry = async (
+    { inquiryId, authorId, accessScope, visibility, lock = false },
+    executor,
+) => {
+    const inquiry = await findWritableInquiry(
+        { inquiryId, authorId, accessScope, lock },
+        executor,
+    );
 
     if (!inquiry) {
         throw new AppError("Inquiry not found.", 404);
@@ -67,23 +50,10 @@ const getWritableInquiry = async ({
     return inquiry;
 };
 
-const messageFields = {
-    id: messages.id,
-    authorId: messages.authorId,
-    authorName:
-        sql`COALESCE(${customer.fullName}, ${employee.fullName}, ${users.email})`.as(
-            "author_name",
-        ),
-    authorRole: users.role,
-    body: messages.body,
-    replyToMessageId: messages.replyToMessageId,
-    createdAt: messages.createdAt,
-};
-
 const createMessage = async ({
     inquiryId,
     authorId,
-    accessColumn,
+    accessScope,
     visibility,
     body,
     replyToMessageId = null,
@@ -95,7 +65,7 @@ const createMessage = async ({
     const access = {
         inquiryId: id,
         authorId,
-        accessColumn,
+        accessScope,
         visibility,
     };
 
@@ -109,7 +79,7 @@ const createMessage = async ({
             );
         }
 
-        await getWritableInquiry({ database: db, ...access });
+        await ensureWritableInquiry(access);
 
         const validated = await validateReplyAttachment(file);
 
@@ -127,27 +97,18 @@ const createMessage = async ({
     let result;
 
     try {
-        result = await db.transaction(async (tx) => {
-            const inquiry = await getWritableInquiry({
-                database: tx,
-                ...access,
-                lock: true,
-            });
+        result = await withTransaction(async (tx) => {
+            const inquiry = await ensureWritableInquiry(
+                { ...access, lock: true },
+                tx,
+            );
 
             if (replyToMessageId) {
-                const [originalMessage] = await tx
-                    .select({ id: messages.id })
-                    .from(messages)
-                    .innerJoin(users, eq(users.id, messages.authorId))
-                    .where(
-                        and(
-                            eq(messages.id, replyToMessageId),
-                            eq(messages.inquiryId, id),
-                            eq(messages.visibility, "PUBLIC"),
-                            eq(users.role, "EMPLOYEE"),
-                        ),
-                    )
-                    .limit(1);
+                const originalMessage = await findPublicEmployeeMessageInInquiry(
+                    replyToMessageId,
+                    id,
+                    tx,
+                );
 
                 if (!originalMessage) {
                     throw new AppError(
@@ -157,34 +118,27 @@ const createMessage = async ({
                 }
             }
 
-            const [inserted] = await tx
-                .insert(messages)
-                .values({
+            const inserted = await insertMessage(
+                {
                     inquiryId: id,
                     authorId,
                     body,
                     visibility,
                     replyToMessageId,
-                })
-                .returning({ id: messages.id });
+                },
+                tx,
+            );
 
             let attachment = null;
 
             if (uploaded) {
-                const [savedAttachment] = await tx
-                    .insert(attachments)
-                    .values({
+                attachment = await insertAttachment(
+                    {
                         messageId: inserted.id,
                         ...uploaded,
-                    })
-                    .returning({
-                        id: attachments.id,
-                        originalName: attachments.originalName,
-                        mimeType: attachments.mimeType,
-                        sizeBytes: attachments.sizeBytes,
-                    });
-
-                attachment = savedAttachment;
+                    },
+                    tx,
+                );
             }
 
             let notification = null;
@@ -204,21 +158,17 @@ const createMessage = async ({
             }
 
             if (notification) {
-                await tx.insert(notifications).values({
-                    ...notification,
-                    inquiryId: id,
-                    messageId: inserted.id,
-                });
+                await insertNotification(
+                    {
+                        ...notification,
+                        inquiryId: id,
+                        messageId: inserted.id,
+                    },
+                    tx,
+                );
             }
 
-            const [message] = await tx
-                .select(messageFields)
-                .from(messages)
-                .innerJoin(users, eq(users.id, messages.authorId))
-                .leftJoin(customer, eq(customer.userId, users.id))
-                .leftJoin(employee, eq(employee.userId, users.id))
-                .where(eq(messages.id, inserted.id))
-                .limit(1);
+            const message = await findMessageWithAuthorById(inserted.id, tx);
 
             writesFinished = true;
 
@@ -266,7 +216,7 @@ export const customerSendMessage = (inquiryId, customerId, input, file) => {
     return createMessage({
         inquiryId,
         authorId: customerId,
-        accessColumn: inquiries.customerId,
+        accessScope: "CUSTOMER",
         visibility: "PUBLIC",
         body,
         replyToMessageId,
@@ -281,7 +231,7 @@ export const employeeSendMessage = (inquiryId, employeeId, input, file) => {
     return createMessage({
         inquiryId,
         authorId: employeeId,
-        accessColumn: inquiries.assignedEmployeeId,
+        accessScope: "EMPLOYEE",
         visibility: "PUBLIC",
         body,
         file,
@@ -294,89 +244,57 @@ export const employeeSendNote = (inquiryId, employeeId, input) => {
     return createMessage({
         inquiryId,
         authorId: employeeId,
-        accessColumn: inquiries.assignedEmployeeId,
+        accessScope: "EMPLOYEE",
         visibility: "INTERNAL",
         body,
     });
 };
 
-const getPublicReplies = async (inquiryId, accessColumn, viewerId) => {
+const getPublicReplies = async (inquiryId, accessScope, viewerId) => {
     const id = inquiryIdSchema.parse(inquiryId);
-
-    const rows = await db
-        .select({
-            reply: messageFields,
-            attachment: {
-                id: attachments.id,
-                originalName: attachments.originalName,
-                mimeType: attachments.mimeType,
-                sizeBytes: attachments.sizeBytes,
-            },
-        })
-        .from(inquiries)
-        .leftJoin(
-            messages,
-            and(
-                eq(messages.inquiryId, inquiries.id),
-                eq(messages.visibility, "PUBLIC"),
-            ),
-        )
-        .leftJoin(attachments, eq(attachments.messageId, messages.id))
-        .leftJoin(users, eq(users.id, messages.authorId))
-        .leftJoin(customer, eq(customer.userId, users.id))
-        .leftJoin(employee, eq(employee.userId, users.id))
-        .where(and(eq(inquiries.id, id), eq(accessColumn, viewerId)))
-        .orderBy(asc(messages.createdAt), asc(messages.id));
+    const rows = await findPublicRepliesByInquiry(id, accessScope, viewerId);
 
     if (rows.length === 0) {
         throw new AppError("Inquiry not found.", 404);
     }
 
-    const replies = [];
+    const repliesById = new Map();
 
     for (const row of rows) {
-        if (row.reply?.id) {
-            replies.push({
+        if (!row.reply?.id) continue;
+
+        let entry = repliesById.get(row.reply.id);
+        if (!entry) {
+            entry = {
                 ...row.reply,
-                attachment: row.attachment?.id ? row.attachment : null,
-            });
+                attachment: null,
+                attachments: [],
+            };
+            repliesById.set(row.reply.id, entry);
+        }
+
+        if (row.attachment?.id) {
+            entry.attachments.push(row.attachment);
+            if (!entry.attachment) {
+                entry.attachment = row.attachment;
+            }
         }
     }
 
-    return replies;
+    return Array.from(repliesById.values());
 };
 
 export const customerGetMessages = (inquiryId, customerId) => {
-    return getPublicReplies(inquiryId, inquiries.customerId, customerId);
+    return getPublicReplies(inquiryId, "CUSTOMER", customerId);
 };
 
 export const employeeGetMessage = (inquiryId, employeeId) => {
-    return getPublicReplies(inquiryId, inquiries.assignedEmployeeId, employeeId);
+    return getPublicReplies(inquiryId, "EMPLOYEE", employeeId);
 };
 
 export const employeeGetNotes = async (inquiryId, employeeId) => {
     const id = inquiryIdSchema.parse(inquiryId);
-
-    const rows = await db
-        .select({ message: messageFields })
-        .from(inquiries)
-        .leftJoin(
-            messages,
-            and(
-                eq(messages.inquiryId, inquiries.id),
-                eq(messages.visibility, "INTERNAL"),
-            ),
-        )
-        .leftJoin(users, eq(users.id, messages.authorId))
-        .leftJoin(customer, eq(customer.userId, users.id))
-        .leftJoin(employee, eq(employee.userId, users.id))
-        .where(
-            and(
-                eq(inquiries.id, id),
-                eq(inquiries.assignedEmployeeId, employeeId),
-            ),
-        )
-        .orderBy(asc(messages.createdAt), asc(messages.id));
+    const rows = await findInternalNotesByInquiry(id, employeeId);
 
     if (rows.length === 0) {
         throw new AppError("Inquiry not found.", 404);

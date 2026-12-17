@@ -1,6 +1,7 @@
 import { registerUser, loginUser, getCurrentUser, listAllCustomers, listAllEmployee, setEmployeeActiveStatus } from "../services/auth.service.mjs";
 import { extractRequestToken } from "../middlewares/authenticate.mjs";
 import { authCookiesOptions, buildTokenCookie } from "../utils/jwtToken.mjs";
+import { revokeToken } from "../utils/token.mjs";
 import AppError from "../utils/AppError.mjs";
 
 export const register = async (req, res, next) => {
@@ -27,7 +28,6 @@ export const login = async (req, res, next) => {
             success: true,
             message: "Successfullt Logged In",
             data: user,
-            token
         })
 
     } catch (error) {
@@ -42,6 +42,7 @@ export const logout = async (req, res, next) => {
         return next(new AppError("No user is looged In", 401));
     }
 
+    await revokeToken(token);
     res.clearCookie("token", authCookiesOptions)
 
     res.status(200).json({

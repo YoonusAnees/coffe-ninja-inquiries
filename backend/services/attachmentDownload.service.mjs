@@ -1,46 +1,20 @@
-import { and, eq } from "drizzle-orm";
-import { z } from "zod";
-
 import { cloudinary } from "../config/cloudinary.mjs";
-import { db } from "../config/db/db.mjs";
-import { attachments } from "../config/db/schema/schema.attachments.mjs";
-import { inquiries } from "../config/db/schema/schema.inquiries.mjs";
-import { messages } from "../config/db/schema/schema.messages.mjs";
+import { findAuthorizedAttachmentForDownload } from "../repositories/attachment.repository.mjs";
 import AppError from "../utils/AppError.mjs";
-
-const attachmentIdSchema = z.string().uuid();
+import { attachmentIdSchema } from "../utils/validation/attachment.validation.mjs";
 
 export const downloadReplyAttachment = async (attachmentId, viewer) => {
     const id = attachmentIdSchema.parse(attachmentId);
 
-    let accessCheck;
-
-    if (viewer.role === "CUSTOMER") {
-        accessCheck = eq(inquiries.customerId, viewer.id);
-    } else if (viewer.role === "EMPLOYEE") {
-        accessCheck = eq(inquiries.assignedEmployeeId, viewer.id);
-    } else {
+    if (viewer.role !== "CUSTOMER" && viewer.role !== "EMPLOYEE") {
         throw new AppError("This download is for customers and employees.", 403);
     }
 
-    const [file] = await db
-        .select({
-            publicId: attachments.cloudinaryPublicId,
-            resourceType: attachments.resourceType,
-            originalName: attachments.originalName,
-            mimeType: attachments.mimeType,
-        })
-        .from(attachments)
-        .innerJoin(messages, eq(messages.id, attachments.messageId))
-        .innerJoin(inquiries, eq(inquiries.id, messages.inquiryId))
-        .where(
-            and(
-                eq(attachments.id, id),
-                eq(messages.visibility, "PUBLIC"),
-                accessCheck,
-            ),
-        )
-        .limit(1);
+    const file = await findAuthorizedAttachmentForDownload(
+        id,
+        viewer.role,
+        viewer.id,
+    );
 
     if (!file) {
         throw new AppError("Attachment not found.", 404);

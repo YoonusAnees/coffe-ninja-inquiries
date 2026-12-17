@@ -8,3 +8,5 @@ const pool = new Pool({
 });
 
 export const db = drizzle({ client: pool });
+
+export const closeDbPool = () => pool.end();

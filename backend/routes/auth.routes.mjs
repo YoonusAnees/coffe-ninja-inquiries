@@ -7,8 +7,8 @@ import { loginLimiter, registerLimiter, } from "../middlewares/rateLimit.mjs";
 
 const router = Router();
 
-router.post("/register", loginLimiter, register);
-router.post("/login", registerLimiter, login);
+router.post("/register", registerLimiter, register);
+router.post("/login", loginLimiter, login);
 router.post("/logout", logout)
 router.get('/profile', verifyUser, myProfile)
 router.get("/get-all-customers", verifyUser, rolebasedAccess("ADMIN"), getAllCustomer);

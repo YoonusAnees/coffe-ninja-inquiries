@@ -1,6 +1,7 @@
 import express from "express"
 import cookieParser from 'cookie-parser';
 import { allowedOrigins } from "./config/cors.mjs";
+import { verifyCsrfOrigin } from "./middlewares/csrf.mjs";
 import { apiLimiter } from "./middlewares/rateLimit.mjs";
 import errorMiddleware from "./middlewares/error.mjs";
 import authRoute from "./routes/auth.routes.mjs";
@@ -38,6 +39,7 @@ app.use((req, res, next) => {
 
 app.use(express.json());
 app.use(cookieParser());
+app.use("/api", verifyCsrfOrigin);
 app.use("/api", apiLimiter);
 
 

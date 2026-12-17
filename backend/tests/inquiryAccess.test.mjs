@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { rolebasedAccess } from "../middlewares/authorize.mjs";
 import AppError from "../utils/AppError.mjs";
 
-test("rolebasedAccess blocks CUSTOMER from ADMIN-only endpoints with 401", () => {
+test("rolebasedAccess blocks CUSTOMER from ADMIN-only endpoints with 403", () => {
     const middleware = rolebasedAccess("ADMIN");
     const req = { user: { id: "user-1", role: "CUSTOMER" } };
     let capturedError = null;
@@ -13,7 +13,7 @@ test("rolebasedAccess blocks CUSTOMER from ADMIN-only endpoints with 401", () =>
     });
 
     assert.ok(capturedError instanceof AppError);
-    assert.equal(capturedError.statusCode, 401);
+    assert.equal(capturedError.statusCode, 403);
     assert.equal(capturedError.message, "No Permission");
 });
 

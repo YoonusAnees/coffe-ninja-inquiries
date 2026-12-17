@@ -71,6 +71,19 @@ export const attachNotificationSocket = (httpServer) => {
     });
 };
 
+export const closeNotificationSocket = () =>
+    new Promise((resolve) => {
+        if (!io) {
+            resolve();
+            return;
+        }
+
+        io.close(() => {
+            io = undefined;
+            resolve();
+        });
+    });
+
 export const notifyEmployeeInboxChanged = (employeeId) => {
     if (io) {
         io.to(employeeRoom(employeeId)).emit("notifications:changed");

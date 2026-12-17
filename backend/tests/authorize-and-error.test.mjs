@@ -45,7 +45,7 @@ test("rolebasedAccess rejects users without a permitted role", () => {
     });
 
     assert.ok(passedError instanceof AppError);
-    assert.equal(passedError.statusCode, 401);
+    assert.equal(passedError.statusCode, 403);
     assert.equal(passedError.message, "No Permission");
 });
 
